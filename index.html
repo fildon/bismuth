@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bismuth</title>
+<meta name="claude:search" content="Generative art: bismuth hopper crystals growing from scattered seeds on a dark screen, seen from above. Square stepped terraces spread, collide and shift from silver through yellow, magenta, blue and green as their oxide skin thickens. Click to grow a new set.">
+<style>
+:root{color-scheme:dark}
+html,body{height:100%;margin:0;background:#08080a;overflow:hidden}
+canvas{display:block;width:100%;height:100%;object-fit:cover;cursor:pointer;touch-action:manipulation}
+canvas:focus-visible{outline:2px solid #fff;outline-offset:-4px}
+p{position:fixed;inset:0;display:grid;place-content:center;margin:0;padding:16px;color:#ddd;font:16px/1.5 system-ui,sans-serif;text-align:center}
+p[hidden]{display:none}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0" role="button" aria-label="Bismuth crystals growing. Activate to grow a new set."></canvas>
+<p id="msg" hidden>This piece needs WebGL 2, which this browser doesn't have switched on.</p>
+<script>
+{
+// ---------- Tuning. Times in seconds, lengths in CSS pixels. ----------
+const T = {
+  spacing: 250,        // rough distance between seeds
+  stagger: 9,          // seeds appear over this long
+  step: [3.5, 13],      // narrowest and widest terrace step
+  nucleate: [0.10, 0.5], // chance per second of a new layer starting at a corner; each side differs
+  midFacet: 0.012,     // the same chance mid-side, relative to a corner
+  run: 30,             // cells per second a layer travels along a side
+  creepStart: 0.0016,  // chance per second, per cell, of a terrace starting to creep inwards
+  creepRun: 26,        // cells per second along a creeping terrace
+  creepMin: 6,         // never start a creep that could only cover fewer cells than this
+  creepTurn: 0.6,      // chance of carrying on round an inside corner
+  creepReach: 4,       // how many steps in from the rim before creep starves
+  oxideTime: 38,       // seconds for the skin to get most of the way to its final thickness
+  oxideMax: [118, 168], // final thickness in nanometres; each crystal differs
+  cool: 3              // seconds for colours to settle once growth stops
+};
+const N = 241, MID = 120, EMPTY = -1, BLOCKED = -2, TICK = 1 / 30, MAXC = 32;
+const DX = [1, 0, -1, 0], DY = [0, 1, 0, -1];
+const rnd = (a = 1, b) => b === undefined ? Math.random() * a : a + Math.random() * (b - a);
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false });
+if (!gl) document.getElementById('msg').hidden = false;
+else {
+
+// ---------- Colour: light interfering in an oxide film over bismuth ----------
+// Optical constants are approximate; the hues come from the thickness, not from a palette.
+function filmLUT() {
+  const out = new Uint8Array(256 * 4), n1 = 2.45;
+  const g = (x, m, a, b) => Math.exp(-0.5 * ((x - m) / (x < m ? a : b)) ** 2);
+  for (let i = 0; i < 256; i++) {
+    const d = i / 255 * 200;
+    let X = 0, Y = 0, Z = 0, W = [0, 0, 0];
+    for (let l = 390; l <= 700; l += 5) {
+      const n2 = 2.1 + (l - 450) * 0.0065, k2 = 3.2 + (l - 450) * 0.0055;
+      const r01 = (1 - n1) / (1 + n1), den = (n1 + n2) ** 2 + k2 * k2;
+      const a = (n1 * n1 - n2 * n2 - k2 * k2) / den, b = -2 * n1 * k2 / den;
+      const ph = 4 * Math.PI * n1 * d / l, c = Math.cos(ph), s = Math.sin(ph);
+      // r = (r01 + r12 e^iph) / (1 + r01 r12 e^iph), with the sign convention n + ik
+      const er = a * c - b * s, ei = a * s + b * c;
+      const R = ((r01 + er) ** 2 + ei * ei) / ((1 + r01 * er) ** 2 + (r01 * ei) ** 2);
+      const x = 1.056 * g(l, 599.8, 37.9, 31) + 0.362 * g(l, 442, 16, 26.7) - 0.065 * g(l, 501.1, 20.4, 26.2);
+      const y = 0.821 * g(l, 568.8, 46.9, 40.5) + 0.286 * g(l, 530.9, 16.3, 31.1);
+      const z = 1.217 * g(l, 437, 11.8, 36) + 0.681 * g(l, 459, 26, 13.8);
+      X += R * x; Y += R * y; Z += R * z; W[0] += x; W[1] += y; W[2] += z;
+    }
+    X *= 0.9505 / W[0]; Y /= W[1]; Z *= 1.089 / W[2];
+    let rgb = [3.2406 * X - 1.5372 * Y - 0.4986 * Z, -0.9689 * X + 1.8758 * Y + 0.0415 * Z, 0.0557 * X - 0.204 * Y + 1.057 * Z];
+    const m = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    rgb.forEach((v, j) => {
+      v = Math.max(0, Math.min(1, (m + (v - m) * 1.25) * 1.25));
+      out[i * 4 + j] = 255 * v ** (1 / 2.2);
+    });
+    out[i * 4 + 3] = 255;
+  }
+  return out;
+}
+
+// ---------- Drawing ----------
+const VS = `#version 300 es
+void main(){ vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.-1.,0,1); }`;
+const FS = `#version 300 es
+precision highp float; precision highp sampler2D;
+uniform sampler2D S, L; uniform float clock, px, full; uniform float top[${MAXC + 1}]; uniform float tone[${MAXC + 1}]; uniform float film[${MAXC + 1}];
+uniform ivec2 size; out vec4 o;
+float hash(vec2 p){ p=fract(p*vec2(.1031,.1030)); p+=dot(p,p.yx+33.33); return fract((p.x+p.y)*p.x); }
+float noise(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+1.),f.x),f.y); }
+vec4 at(ivec2 p){ return texelFetch(S,clamp(p,ivec2(0),size-1),0); }
+void main(){
+  ivec2 p=ivec2(gl_FragCoord.x, float(size.y)-gl_FragCoord.y);
+  vec4 s=at(p); vec2 q=vec2(p)/px;
+  if(s.b<.5){ o=vec4(vec3(.030,.030,.036)+.012*noise(q*.02),1); return; }
+  int id=int(s.b+.5);
+  // s = when this surface was exposed, its level, its crystal, a per-layer variation
+  float age=max(0.,clock-s.r);
+  float depth=top[id]-s.g;
+  float d=film[id]*sqrt(1.-exp(-age/full))*(.92+.16*s.a)*(.74+.5*noise(q*.009+s.b*7.));
+  vec3 c=texture(L,vec2(d/200.,.5)).rgb; c*=c;
+  c*=tone[id]*(.2+.8*exp(-depth*.06));
+  // brushed-metal sheen: each layer catches the light a little differently
+  c*=.72+.42*noise(q*.006+s.a*9.+s.b*3.)+.12*s.a;
+  // light from the top left: higher steps cast a shadow, edges facing it catch a glint
+  float sh=0.;
+  for(int i=1;i<=5;i++){ vec4 n=at(p-ivec2(ceil(float(i)*px))); 
+    if(n.b==s.b&&n.g>s.g) sh=max(sh,1.-float(i-1)*.2); }
+  c*=1.-.62*sh;
+  int e=int(max(1.,px*.6));
+  vec4 a=at(p-ivec2(e,0)), b=at(p-ivec2(0,e)), f=at(p+ivec2(e,0)), g=at(p+ivec2(0,e));
+  if((a.b==s.b&&a.g<s.g)||(b.b==s.b&&b.g<s.g)) c=c*1.45+.05;
+  else if((f.b==s.b&&f.g<s.g)||(g.b==s.b&&g.g<s.g)) c=c*1.12+.015;
+  if(a.b!=s.b||b.b!=s.b) c*=.5;
+  o=vec4(sqrt(clamp(c,0.,1.)),1);
+}`;
+const prog = gl.createProgram();
+for (const [t, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, FS]]) {
+  const s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+  gl.attachShader(prog, s);
+}
+gl.linkProgram(prog); gl.useProgram(prog); gl.bindVertexArray(gl.createVertexArray());
+const U = n => gl.getUniformLocation(prog, n);
+const u = Object.fromEntries(['S', 'L', 'clock', 'px', 'full', 'film', 'top', 'tone', 'size'].map(n => [n, U(n)]));
+function texture(unit, filter) {
+  const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+}
+texture(1, gl.LINEAR);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, filmLUT());
+texture(0, gl.NEAREST);
+gl.uniform1i(u.S, 0); gl.uniform1i(u.L, 1);
+
+// ---------- State ----------
+let W, H, px, S, crystals, time, clock, temp, covered, lastFill, growing, dirty, allDirty;
+
+function lines() {
+  // uneven grid lines, so every step has its own width; runs of similar widths look natural
+  const a = new Float64Array(N + 1), [lo, hi] = T.step;
+  a[MID] = -4 * px; a[MID + 1] = 4 * px;
+  for (const dir of [1, -1]) {
+    let w = rnd(lo, hi);
+    for (let i = dir > 0 ? MID + 2 : MID - 1; i >= 0 && i <= N; i += dir) {
+      w = Math.random() < 0.3 ? lo + (hi - lo) * Math.random() ** 1.8 : Math.max(lo, Math.min(hi, w * rnd(0.8, 1.25)));
+      a[i] = a[i - dir] + dir * w * px;
+    }
+  }
+  return a;
+}
+
+function reset() {
+  const cw = Math.max(1, innerWidth), ch = Math.max(1, innerHeight);
+  px = Math.min(2, Math.sqrt(3.6e6 / (cw * ch)), 4096 / Math.max(cw, ch));
+  W = canvas.width = Math.round(cw * px); H = canvas.height = Math.round(ch * px);
+  S = new Float32Array(W * H * 4);
+  gl.viewport(0, 0, W, H);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, W, H, 0, gl.RGBA, gl.FLOAT, S);
+  time = clock = covered = lastFill = 0; temp = 1; growing = true; dirty = []; allDirty = false;
+  const count = Math.max(4, Math.min(MAXC - 2, Math.round(cw * ch / T.spacing ** 2)));
+  crystals = [];
+  for (let c = 0; c < count; c++) {
+    let best, far = -1;
+    for (let t = 0; t < 7; t++) {           // spread out, but not evenly
+      const p = [rnd(W), rnd(H)];
+      const d = Math.min(1e9, ...crystals.map(o => Math.hypot(o.x - p[0], o.y - p[1])));
+      if (d > far) { far = d; best = p; }
+    }
+    const an = rnd(Math.PI / 2);
+    crystals.push({
+      id: c + 1, x: best[0], y: best[1], cos: Math.cos(an), sin: Math.sin(an), xs: lines(), ys: lines(),
+      h: new Int16Array(N * N).fill(EMPTY), v: new Float32Array(N * N), sweeps: [],
+      pace: DX.map(() => rnd(...T.nucleate)), spin: rnd(0.15, 0.9), chir: Math.random() < 0.5 ? 1 : -1,
+      start: c ? rnd(T.stagger) : 0.3, tone: rnd(0.84, 1.08), film: rnd(...T.oxideMax), x0: MID, x1: MID, y0: MID, y1: MID, top: 0, born: false
+    });
+  }
+}
+
+// Paint one grid cell of a crystal into the screen. Pixels another crystal owns are left alone,
+// which is what makes two crystals stop against each other. Returns the fraction claimed.
+function paint(c, i, j) {
+  const u0 = c.xs[i], u1 = c.xs[i + 1], v0 = c.ys[j], v1 = c.ys[j + 1];
+  let ax = 1e9, ay = 1e9, bx = -1e9, by = -1e9;
+  for (const [a, b] of [[u0, v0], [u1, v0], [u0, v1], [u1, v1]]) {
+    const X = c.x + a * c.cos - b * c.sin, Y = c.y + a * c.sin + b * c.cos;
+    ax = Math.min(ax, X); bx = Math.max(bx, X); ay = Math.min(ay, Y); by = Math.max(by, Y);
+  }
+  ax = Math.max(0, Math.floor(ax)); ay = Math.max(0, Math.floor(ay));
+  bx = Math.min(W - 1, Math.ceil(bx)); by = Math.min(H - 1, Math.ceil(by));
+  if (ax > bx || ay > by) return 0;
+  const k = j * N + i; let got = 0;
+  for (let y = ay; y <= by; y++) for (let x = ax; x <= bx; x++) {
+    const a = x - c.x, b = y - c.y, U = a * c.cos + b * c.sin, V = b * c.cos - a * c.sin;
+    if (U < u0 || U >= u1 || V < v0 || V >= v1) continue;
+    const p = (y * W + x) * 4, owner = S[p + 2];
+    if (owner && owner !== c.id) continue;
+    if (!owner) covered++;
+    got++; S[p] = clock; S[p + 1] = c.h[k]; S[p + 2] = c.id; S[p + 3] = c.v[k];
+  }
+  if (got) dirty.push([ax, ay, bx - ax + 1, by - ay + 1]);
+  return got / ((u1 - u0) * (v1 - v0));
+}
+
+function fill(c, i, j, h, v) {
+  const k = j * N + i;
+  c.h[k] = h; c.v[k] = v;
+  if (paint(c, i, j) < 0.12) { c.h[k] = BLOCKED; return false; }
+  c.x0 = Math.min(c.x0, i); c.x1 = Math.max(c.x1, i); c.y0 = Math.min(c.y0, j); c.y1 = Math.max(c.y1, j);
+  c.top = Math.max(c.top, h); lastFill = time;
+  return true;
+}
+
+// ---------- Creep: a layer spilling inwards from a higher step ----------
+// It always travels as a whole strip along the foot of the step, so its edges stay straight.
+// `out` is the direction of the higher step, `way` the direction of travel (indexes into DX, DY).
+function canCreep(c, i, j, out, base) {
+  if (i <= c.x0 || j <= c.y0 || i >= c.x1 || j >= c.y1) return false;
+  const k = j * N + i;
+  return c.h[k] === base && c.h[k + DX[out] + DY[out] * N] > base;
+}
+function startSweep(c, i, j, base, min) {
+  let best = 0, out = 0;
+  for (let d = 0; d < 4; d++) {
+    if (!canCreep(c, i, j, d, base)) continue;
+    let len = 1;
+    for (const w of [(d + 1) % 4, (d + 3) % 4])
+      for (let r = 1; canCreep(c, i + DX[w] * r, j + DY[w] * r, d, base); r++) len++;
+    if (len > best) { best = len; out = d; }
+  }
+  if (best < min) return;
+  const val = rnd();
+  raise(c, i, j, base + 1, val);
+  for (const way of [(out + 1) % 4, (out + 3) % 4])
+    c.sweeps.push({ i, j, out, way, base, val, owed: 0, left: Math.random() < 0.65 ? 1e9 : Math.round(rnd(min, 30)) });
+}
+function raise(c, i, j, lvl, val) {
+  const k = j * N + i;
+  c.h[k] = lvl; c.v[k] = val; paint(c, i, j);
+}
+function runSweeps(c, dt) {
+  c.sweeps = c.sweeps.filter(s => {
+    for (s.owed += T.creepRun * dt; s.owed >= 1; s.owed--) {
+      if (s.left-- <= 0) return false;
+      let i = s.i + DX[s.way], j = s.j + DY[s.way];
+      if (!canCreep(c, i, j, s.out, s.base)) {
+        // blocked by the next side of the pit: turn inwards along it, or stop here
+        const out = s.way, way = (s.out + 2) % 4;
+        i = s.i + DX[way]; j = s.j + DY[way];
+        if (!canCreep(c, i, j, out, s.base) || Math.random() > T.creepTurn) return false;
+        s.out = out; s.way = way;
+      }
+      s.i = i; s.j = j;
+      raise(c, i, j, s.base + 1, s.val);
+    }
+    return true;
+  });
+}
+
+// ---------- The growth rule ----------
+function grow(c, dt) {
+  if (!c.born) { if (time >= c.start) { c.born = true; fill(c, MID, MID, 0, rnd()); } return; }
+  const { h, v } = c, todo = [];
+  const own = (i, j) => i >= 0 && j >= 0 && i < N && j < N && h[j * N + i] >= 0;
+  for (let s = 0; s < 4; s++) c.pace[s] = Math.max(T.nucleate[0] * 0.6, Math.min(T.nucleate[1], c.pace[s] * (1 + rnd(-1, 1) * 0.5 * Math.sqrt(dt) * 0.4)));
+  for (let j = Math.max(1, c.y0 - 1); j <= Math.min(N - 2, c.y1 + 1); j++)
+  for (let i = Math.max(1, c.x0 - 1); i <= Math.min(N - 2, c.x1 + 1); i++) {
+    const k = j * N + i, here = h[k];
+    if (here === BLOCKED) continue;
+    let n = 0, hi = -1, lo = 1e9, hd = 0, ld = 0;
+    for (let s = 0; s < 4; s++) {
+      const q = h[k + DX[s] + DY[s] * N];
+      if (q >= 0) { n++; if (q > hi) { hi = q; hd = s; } if (q < lo) { lo = q; ld = s; } }
+    }
+    if (!n) continue;
+    if (here === EMPTY) {
+      if (n > 1) {
+        // a layer already running along this side reaches the next cell
+        if (Math.random() < T.run * dt) todo.push([0, i, j, hi, v[k + DX[hd] + DY[hd] * N], hd, ld]);
+        continue;
+      }
+      // a flat side: a new layer has to start, and corners see the most fresh metal
+      const bi = i + DX[hd], bj = j + DY[hd], tx = DY[hd], ty = DX[hd];
+      let corner = false, run = 0;
+      for (const m of [1, -1]) {
+        if (own(bi + tx * m, bj + ty * m)) { for (let r = 1; r <= 4 && own(bi + tx * m * r, bj + ty * m * r); r++) run++; }
+        else if (!own(bi + tx * m + DX[hd], bj + ty * m + DY[hd])) corner = true;
+      }
+      const wide = tx ? c.x1 - c.x0 : c.y1 - c.y0;
+      if (run < Math.min(4, wide)) continue;
+      if (Math.random() < c.pace[(hd + 2) % 4] * (corner ? 1 : T.midFacet) * dt) todo.push([1, i, j, hi + 1, rnd()]);
+    } else if (hi > here) {
+      // a higher neighbour can spill inwards over this one, less and less with distance from the rim
+      const dist = Math.min(i - c.x0, c.x1 - i, j - c.y0, c.y1 - j);
+      if (dist < 1) continue;
+      let walls = 0;
+      for (let s = 0; s < 4; s++) if (h[k + DX[s] + DY[s] * N] > here) walls++;
+      // a narrow trench closes over quickly; anything else has to wait its turn
+      const chance = walls > 2 ? 2 : T.creepStart * Math.exp(-dist / T.creepReach);
+      if (Math.random() < chance * dt) startSweep(c, i, j, here, walls > 2 ? 1 : T.creepMin);
+    }
+  }
+  runSweeps(c, dt);
+  for (const [kind, i, j, lvl, val, a, b] of todo) {
+    const k = j * N + i;
+    if (h[k] !== EMPTY || !fill(c, i, j, lvl, val) || kind) continue;
+    // at the end of a side, a layer may turn the corner and carry on: that winds a square spiral
+    const mx = -DX[a], my = -DY[a], ox = -DX[b], oy = -DY[b];
+    const ni = i + mx, nj = j + my;
+    if (ni < 1 || nj < 1 || ni > N - 2 || nj > N - 2) continue;
+    if (mx * oy - my * ox === c.chir && h[nj * N + ni] === EMPTY && !own(ni - ox, nj - oy) && Math.random() < c.spin) fill(c, ni, nj, lvl, val);
+  }
+}
+
+function step(dt) {
+  time += dt;
+  if (growing) {
+    for (const c of crystals) grow(c, dt);
+    if (time > T.stagger + 4 && (covered > 0.985 * W * H || time - lastFill > 16)) growing = false;
+  } else temp *= Math.exp(-dt / T.cool);
+  clock += dt * temp;   // the oxide clock: runs while hot, stops as it cools
+}
+
+function upload() {
+  if (allDirty || dirty.length > 400) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, W, H, gl.RGBA, gl.FLOAT, S);
+  else {
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, W);
+    for (const [x, y, w, h] of dirty) gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, w, h, gl.RGBA, gl.FLOAT, S, (y * W + x) * 4);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+  }
+  dirty = []; allDirty = false;
+}
+
+function draw() {
+  upload();
+  const top = new Float32Array(MAXC + 1), tone = new Float32Array(MAXC + 1), film = new Float32Array(MAXC + 1);
+  for (const c of crystals) { top[c.id] = c.shown = (c.shown || 0) + (c.top - (c.shown || 0)) * 0.05; tone[c.id] = c.tone; film[c.id] = c.film; }
+  gl.uniform1fv(u.top, top); gl.uniform1fv(u.tone, tone); gl.uniform1fv(u.film, film);
+  gl.uniform1f(u.clock, clock); gl.uniform1f(u.px, px); gl.uniform1f(u.full, T.oxideTime);
+  gl.uniform2i(u.size, W, H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+let last = 0, owed = 0;
+function frame(now) {
+  owed += Math.min(0.1, (now - last) / 1000 || 0); last = now;
+  while (owed >= TICK) { step(TICK); owed -= TICK; }
+  if (growing || temp > 0.002) draw();
+  requestAnimationFrame(frame);
+}
+
+canvas.addEventListener('click', reset);
+canvas.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); reset(); } });
+canvas.addEventListener('webglcontextlost', () => location.reload());
+reset();
+requestAnimationFrame(frame);
+
+// For tuning from the console: bismuth.skip(30) jumps ahead thirty seconds.
+window.bismuth = { T, reset, skip(s) { const t0 = performance.now(); for (let t = 0; t < s; t += TICK) step(TICK); allDirty = true; for (const c of crystals) c.shown = c.top; draw(); return { time, clock, growing, covered: covered / W / H, ms: performance.now() - t0, tops: crystals.map(c => c.top) }; } };
+}
+}
+</script>
+</body>
+</html>
